@@ -205,7 +205,26 @@ public class Rfc5766TurnClientServerTest {
 				TurnException bind403 = assertThrows(TurnException.class,
 						() -> client.channelBind(0x4002, new InetSocketAddress(loopback, 12345)));
 				assertEquals(403, bind403.getErrorCode());
-				assertTrue(server.getStats().getForbiddenPeers() >= 2);
+
+				// IPv6 ULA (fc00::/7) must also be rejected with 403 Forbidden
+				InetAddress ulaFd = InetAddress.getByName("fd00::1");
+				InetAddress ulaFc = InetAddress.getByName("fc00::1");
+				TurnException ulaPerm403 = assertThrows(TurnException.class, () -> client.createPermission(ulaFd));
+				assertEquals(403, ulaPerm403.getErrorCode());
+				TurnException ulaFcPerm403 = assertThrows(TurnException.class, () -> client.createPermission(ulaFc));
+				assertEquals(403, ulaFcPerm403.getErrorCode());
+				TurnException ulaBind403 = assertThrows(TurnException.class,
+						() -> client.channelBind(0x4003, new InetSocketAddress(ulaFd, 9999)));
+				assertEquals(403, ulaBind403.getErrorCode());
+				assertTrue(server.getStats().getForbiddenPeers() >= 5);
+
+				// Public IPv6 peer on IPv4-only relay must be rejected with 440 Address Family not Supported
+				InetAddress publicV6 = InetAddress.getByName("2606:4700:4700::1111");
+				TurnException famPerm440 = assertThrows(TurnException.class, () -> client.createPermission(publicV6));
+				assertEquals(440, famPerm440.getErrorCode());
+				TurnException famBind440 = assertThrows(TurnException.class,
+						() -> client.channelBind(0x4004, new InetSocketAddress(publicV6, 9999)));
+				assertEquals(440, famBind440.getErrorCode());
 
 				// 3. Wait for nonce to expire -> server returns 438 Stale Nonce, client retries transparently
 				Thread.sleep(90);
@@ -270,6 +289,104 @@ public class Rfc5766TurnClientServerTest {
 			// 6. TurnClientDemo execution
 			TurnClientDemo demo = new TurnClientDemo(loopback, "127.0.0.1", server.getPort(), "alice", "alice-secret");
 			demo.run();
+		}
+	}
+
+	@Test
+	public void testSsrfPeerAddressFilterIpv4AndIpv6RangesAndIpv6RelayE2E() throws Exception {
+		InetAddress loopback = InetAddress.getByName("127.0.0.1");
+		try (TurnServer server = new TurnServer(loopback, 0, "turn.example.org", defaultUsers())) {
+			// Default allowPrivateRelayPeers = false
+			assertFalse(server.isPeerAddressAllowed(null));
+
+			// Blocked IPv4 ranges
+			String[] blockedIpv4 = {
+				"0.0.0.0", "0.0.0.1", "0.255.255.255",
+				"10.0.0.1", "100.64.0.1", "100.127.255.254",
+				"127.0.0.1", "169.254.169.254", "172.16.0.1",
+				"192.0.0.1", "192.168.1.1", "198.18.0.1", "198.19.255.254",
+				"224.0.0.1", "240.0.0.1", "255.255.255.255"
+			};
+			for (String ip : blockedIpv4) {
+				assertFalse(server.isPeerAddressAllowed(InetAddress.getByName(ip)),
+						"Expected IPv4 peer to be blocked: " + ip);
+			}
+
+			// Blocked IPv6 ranges (including RFC 4193 fc00::/7 ULA, NAT64, SIIT, IPv4-compatible, discard)
+			String[] blockedIpv6 = {
+				"::", "::1",
+				"fe80::1", "fec0::1", "ff02::1",
+				"fc00::1", "fcff:ffff::1", "fd00::1", "fd12:3456:789a::1", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+				"100::1",
+				"::127.0.0.1", "::10.0.0.1",
+				"::ffff:127.0.0.1", "::ffff:10.0.0.1",
+				"::ffff:0:127.0.0.1", "::ffff:0:1.1.1.1",
+				"64:ff9b:1::1",
+				"64:ff9b::10.0.0.1", "64:ff9b::127.0.0.1", "64:ff9b::169.254.169.254", "64:ff9b::100.64.0.1"
+			};
+			for (String ip : blockedIpv6) {
+				assertFalse(server.isPeerAddressAllowed(InetAddress.getByName(ip)),
+						"Expected IPv6 peer to be blocked: " + ip);
+			}
+
+			// Allowed public unicast IPv4 & IPv6 (including NAT64 wrapping public IPv4)
+			String[] allowedPublic = {
+				"1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1",
+				"2606:4700:4700::1111", "2001:4860:4860::8888",
+				"fbff::1", "fe00::1",
+				"64:ff9b::1.1.1.1"
+			};
+			for (String ip : allowedPublic) {
+				assertTrue(server.isPeerAddressAllowed(InetAddress.getByName(ip)),
+						"Expected public peer to be allowed: " + ip);
+			}
+
+			// With allowPrivateRelayPeers = true, private/ULA peers allowed while unspecified/multicast stay blocked
+			server.setAllowPrivateRelayPeers(true);
+			assertTrue(server.isPeerAddressAllowed(InetAddress.getByName("fd00::1")));
+			assertTrue(server.isPeerAddressAllowed(InetAddress.getByName("127.0.0.1")));
+			assertFalse(server.isPeerAddressAllowed(InetAddress.getByName("0.0.0.0")));
+			assertFalse(server.isPeerAddressAllowed(InetAddress.getByName("::")));
+			assertFalse(server.isPeerAddressAllowed(InetAddress.getByName("224.0.0.1")));
+			assertFalse(server.isPeerAddressAllowed(InetAddress.getByName("ff02::1")));
+		}
+
+		// End-to-end IPv6 TurnServer reproduction: reject fd00::1 / fc00::1 / 64:ff9b::10.0.0.1 with 403,
+		// and reject cross-family IPv4 peer 1.1.1.1 on IPv6 relay with 440
+		InetAddress ipv6Loopback;
+		try {
+			ipv6Loopback = InetAddress.getByName("::1");
+			try (DatagramSocket probe = new DatagramSocket(0, ipv6Loopback)) {
+				assertTrue(probe.getLocalPort() > 0);
+			}
+		} catch (Exception e) {
+			return; // IPv6 loopback unavailable in environment
+		}
+
+		try (TurnServer v6Server = new TurnServer(ipv6Loopback, 0, "turn.example.org", defaultUsers())) {
+			v6Server.setStatsIntervalSeconds(0);
+			v6Server.start();
+			try (TurnClient v6Client = new TurnClient(ipv6Loopback, "::1", v6Server.getPort(), "alice", "alice-secret")) {
+				v6Client.setTimeoutInitValueMs(40);
+				v6Client.setMaxWaitTimeMs(200);
+				assertNotNull(v6Client.allocate());
+
+				TurnException fd403 = assertThrows(TurnException.class,
+						() -> v6Client.createPermission(InetAddress.getByName("fd00::1")));
+				assertEquals(403, fd403.getErrorCode());
+
+				TurnException chFd403 = assertThrows(TurnException.class,
+						() -> v6Client.channelBind(0x4005, new InetSocketAddress(InetAddress.getByName("fd00::1"), 9999)));
+				assertEquals(403, chFd403.getErrorCode());
+
+				TurnException nat64Priv403 = assertThrows(TurnException.class,
+						() -> v6Client.createPermission(InetAddress.getByName("64:ff9b::10.0.0.1")));
+				assertEquals(403, nat64Priv403.getErrorCode());
+
+				TurnException crossFam440 = assertThrows(TurnException.class,
+						() -> v6Client.createPermission(InetAddress.getByName("1.1.1.1")));
+				assertEquals(440, crossFam440.getErrorCode());
+			}
 		}
 	}
 }

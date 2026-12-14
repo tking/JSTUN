@@ -16,6 +16,7 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
@@ -743,6 +744,12 @@ public class TurnServer implements AutoCloseable {
 				sendError(clientAddr, req, MessageHeaderType.CreatePermissionErrorResponse, 403, username, password);
 				return;
 			}
+			if (!isPeerAddressFamilySupported(peerIp, alloc)) {
+				LOGGER.warn("TURN CreatePermission rejected unsupported peer address family {} for relay {} (user='{}').",
+						peerIp.getHostAddress(), alloc.relayedAddress.getAddress().getHostAddress(), username);
+				sendError(clientAddr, req, MessageHeaderType.CreatePermissionErrorResponse, 440, username, password);
+				return;
+			}
 			peerIps[i] = peerIp;
 		}
 
@@ -788,6 +795,12 @@ public class TurnServer implements AutoCloseable {
 			LOGGER.warn("TURN ChannelBind rejected forbidden peer {} for user='{}'.",
 					peerIp.getHostAddress(), username);
 			sendError(clientAddr, req, MessageHeaderType.ChannelBindErrorResponse, 403, username, password);
+			return;
+		}
+		if (!isPeerAddressFamilySupported(peerIp, alloc)) {
+			LOGGER.warn("TURN ChannelBind rejected unsupported peer address family {} for relay {} (user='{}').",
+					peerIp.getHostAddress(), alloc.relayedAddress.getAddress().getHostAddress(), username);
+			sendError(clientAddr, req, MessageHeaderType.ChannelBindErrorResponse, 440, username, password);
 			return;
 		}
 
@@ -922,6 +935,10 @@ public class TurnServer implements AutoCloseable {
 		return null;
 	}
 
+	private static boolean isPeerAddressFamilySupported(InetAddress peerIp, Allocation alloc) {
+		return (peerIp instanceof Inet6Address) == (alloc.relayedAddress.getAddress() instanceof Inet6Address);
+	}
+
 	boolean isPeerAddressAllowed(InetAddress peerIp) {
 		if (peerIp == null || peerIp.isAnyLocalAddress() || peerIp.isMulticastAddress()) {
 			return false;
@@ -935,15 +952,73 @@ public class TurnServer implements AutoCloseable {
 		if (peerIp.equals(bindAddress) || peerIp.equals(relayAddress)) {
 			return false;
 		}
-		// Reject IPv4 broadcast (255.255.255.255) and CGNAT 100.64.0.0/10
 		byte[] b = peerIp.getAddress();
 		if (b.length == 4) {
 			int b0 = b[0] & 0xFF;
 			int b1 = b[1] & 0xFF;
-			if (b0 == 255 && (b[1] & 0xFF) == 255 && (b[2] & 0xFF) == 255 && (b[3] & 0xFF) == 255) {
+			int b2 = b[2] & 0xFF;
+			// 0.0.0.0/8 ("this network", RFC 6890)
+			if (b0 == 0) {
 				return false;
 			}
-			if (b0 == 100 && (b1 >= 64 && b1 <= 127)) {
+			// 100.64.0.0/10 (CGNAT / Shared Address Space, RFC 6598)
+			if (b0 == 100 && b1 >= 64 && b1 <= 127) {
+				return false;
+			}
+			// 192.0.0.0/24 (IETF Protocol Assignments, RFC 6890)
+			if (b0 == 192 && b1 == 0 && b2 == 0) {
+				return false;
+			}
+			// 198.18.0.0/15 (Benchmarking, RFC 2544)
+			if (b0 == 198 && (b1 == 18 || b1 == 19)) {
+				return false;
+			}
+			// 240.0.0.0/4 (Reserved / Future Use, including 255.255.255.255 broadcast)
+			if (b0 >= 240) {
+				return false;
+			}
+		} else if (b.length == 16) {
+			int b0 = b[0] & 0xFF;
+			int b1 = b[1] & 0xFF;
+			// fc00::/7 (IPv6 Unique Local Addresses, RFC 4193: fc00::/8 and fd00::/8)
+			if ((b0 & 0xFE) == 0xFC) {
+				return false;
+			}
+			// 100::/64 (Discard-Only, RFC 6666)
+			if (b0 == 0x01 && b1 == 0x00 && isAllZero(b, 2, 8)) {
+				return false;
+			}
+			// ::/96 (Deprecated IPv4-compatible IPv6, RFC 4291)
+			if (isAllZero(b, 0, 12)) {
+				return false;
+			}
+			// ::ffff:0:0:0/96 (SIIT IPv4-translated, RFC 2765)
+			if (isAllZero(b, 0, 8) && (b[8] & 0xFF) == 0xFF && (b[9] & 0xFF) == 0xFF
+					&& b[10] == 0 && b[11] == 0) {
+				return false;
+			}
+			// 64:ff9b:1::/48 (NAT64 Local-Use Prefix, RFC 8215)
+			if (b0 == 0x00 && b1 == 0x64 && (b[2] & 0xFF) == 0xFF && (b[3] & 0xFF) == 0x9B
+					&& b[4] == 0x00 && b[5] == 0x01) {
+				return false;
+			}
+			// 64:ff9b::/96 (NAT64 Well-Known Prefix, RFC 6052) -> validate embedded IPv4
+			if (b0 == 0x00 && b1 == 0x64 && (b[2] & 0xFF) == 0xFF && (b[3] & 0xFF) == 0x9B
+					&& isAllZero(b, 4, 12)) {
+				try {
+					InetAddress embeddedV4 = InetAddress.getByAddress(Arrays.copyOfRange(b, 12, 16));
+					return isPeerAddressAllowed(embeddedV4);
+				} catch (UnknownHostException e) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	private static boolean isAllZero(byte[] bytes, int fromInclusive, int toExclusive) {
+		for (int i = fromInclusive; i < toExclusive; i++) {
+			if (bytes[i] != 0) {
 				return false;
 			}
 		}
